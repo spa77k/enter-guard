@@ -1,6 +1,5 @@
-//! OS-independent key policy and partial-insertion recovery, ported from v0.1.0.
-pub mod mac_policy;
-pub mod settings;
+//! OS-independent key handling shared by the Windows and macOS front ends.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Pass,
@@ -8,171 +7,182 @@ pub enum Action {
     Newline,
     Send,
 }
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Modifiers {
-    pub shift: bool,
-    pub left: bool,
-    pub right: bool,
-    pub alt: bool,
-    pub windows: bool,
-}
-impl Modifiers {
-    pub fn control(self) -> bool {
-        self.left || self.right
-    }
-    pub fn can_remap(self) -> bool {
-        !self.shift && !self.alt && !self.windows
-    }
-}
+
+/// Tracks the main and keypad Enter keys so that one physical press is converted once.
 #[derive(Default)]
 pub struct Policy {
-    held: bool,
-    repeats: bool,
-    release: bool,
+    held: [Option<Action>; 2],
 }
+
 impl Policy {
-    pub fn handle(
-        &mut self,
-        down: bool,
-        enabled: bool,
-        discord: bool,
-        m: Modifiers,
-        injected: bool,
-    ) -> Action {
-        if injected {
-            return Action::Pass;
-        }
-        if !down {
-            let action = if self.held && self.release {
-                Action::Suppress
-            } else {
-                Action::Pass
-            };
-            *self = Self::default();
-            return action;
-        }
-        let eligible = enabled && discord && m.can_remap();
-        if self.held {
-            self.repeats |= eligible;
-            return if self.repeats {
-                Action::Suppress
-            } else {
-                Action::Pass
-            };
-        }
-        self.held = true;
-        self.repeats = eligible;
-        self.release = eligible;
-        if !eligible {
-            Action::Pass
-        } else if m.control() {
-            Action::Send
-        } else {
-            Action::Newline
-        }
-    }
-}
-pub const ENTER: u16 = 0x0D;
-pub const SHIFT: u16 = 0xA0;
-pub const LEFT_CTRL: u16 = 0xA2;
-pub const RIGHT_CTRL: u16 = 0xA3;
-pub const INJECTION_TAG: usize = 0x44454731;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Key {
-    pub vk: u16,
-    pub up: bool,
-    pub extended: bool,
-}
-impl Key {
-    pub fn new(vk: u16, up: bool, extended: bool) -> Self {
-        Self { vk, up, extended }
-    }
-}
-pub fn sequence(action: Action, m: Modifiers, keypad: bool) -> Option<Vec<Key>> {
-    if !m.can_remap()
-        || !matches!(action, Action::Newline | Action::Send)
-        || (action == Action::Newline && m.control())
-        || (action == Action::Send && !m.control())
-    {
-        return None;
-    }
-    let mut keys = Vec::with_capacity(6);
-    if action == Action::Newline {
-        keys.push(Key::new(SHIFT, false, false));
-    } else {
-        if m.left {
-            keys.push(Key::new(LEFT_CTRL, true, false));
-        }
-        if m.right {
-            keys.push(Key::new(RIGHT_CTRL, true, true));
-        }
-    }
-    keys.push(Key::new(ENTER, false, keypad));
-    keys.push(Key::new(ENTER, true, keypad));
-    if action == Action::Newline {
-        keys.push(Key::new(SHIFT, true, false));
-    } else {
-        if m.left {
-            keys.push(Key::new(LEFT_CTRL, false, false));
-        }
-        if m.right {
-            keys.push(Key::new(RIGHT_CTRL, false, true));
-        }
-    }
-    Some(keys)
-}
-/// Restore only state changed by the accepted prefix. Never retry Enter-down.
-pub fn cleanup(keys: &[Key], inserted: usize, original: Modifiers) -> Vec<Key> {
-    let (mut enter, mut shift, mut left, mut right, mut keypad) =
-        (false, false, original.left, original.right, false);
-    for key in keys.iter().take(inserted) {
-        match key.vk {
-            ENTER => {
-                enter = !key.up;
-                keypad = key.extended;
+    /// `remap` is `None` to leave a new press alone, otherwise `Some(send)`.
+    /// Auto-repeats of a converted press are suppressed.
+    pub fn down(&mut self, keypad: bool, remap: Option<bool>) -> Action {
+        let slot = &mut self.held[keypad as usize];
+        match *slot {
+            Some(Action::Pass) => Action::Pass,
+            Some(_) => Action::Suppress,
+            None => {
+                let action = match remap {
+                    None => Action::Pass,
+                    Some(true) => Action::Send,
+                    Some(false) => Action::Newline,
+                };
+                *slot = Some(action);
+                action
             }
-            SHIFT => shift = !key.up,
-            LEFT_CTRL => left = !key.up,
-            RIGHT_CTRL => right = !key.up,
-            _ => (),
         }
     }
-    let mut result = Vec::with_capacity(4);
-    if enter {
-        result.push(Key::new(ENTER, true, keypad));
+
+    /// Returns the action chosen when this key went down.
+    pub fn up(&mut self, keypad: bool) -> Action {
+        self.held[keypad as usize].take().unwrap_or(Action::Pass)
     }
-    if shift {
-        result.push(Key::new(SHIFT, true, false));
-    }
-    if original.left && !left {
-        result.push(Key::new(LEFT_CTRL, false, false));
-    }
-    if original.right && !right {
-        result.push(Key::new(RIGHT_CTRL, false, true));
-    }
-    result
 }
-pub fn is_discord_path(path: &str) -> bool {
+
+/// Discord, Discord PTB, Discord Canary, ... on both Windows (`DiscordPTB.exe`)
+/// and macOS (`Discord PTB`): any executable whose file name starts with "Discord".
+pub fn is_discord(path: &str) -> bool {
     path.rsplit(['/', '\\'])
         .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Discord.exe"))
+        .and_then(|name| name.as_bytes().get(..7))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"discord"))
 }
-#[cfg(windows)]
-pub fn encode(keys: &[Key]) -> Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    keys.iter()
-        .map(|k| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: k.vk,
-                    wScan: 0,
-                    dwFlags: if k.up { KEYEVENTF_KEYUP } else { 0 }
-                        | if k.extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
-                    time: 0,
-                    dwExtraInfo: INJECTION_TAG,
-                },
-            },
-        })
-        .collect()
+
+pub const KEY_ENTER: u16 = 0x0D;
+pub const KEY_LSHIFT: u16 = 0xA0;
+pub const KEY_LCTRL: u16 = 0xA2;
+pub const KEY_RCTRL: u16 = 0xA3;
+
+/// Windows key events `(virtual key, key up)` replacing one Enter press.
+/// Newline is Shift+Enter; Send releases the held Ctrl keys around a plain Enter.
+pub fn sequence(send: bool, left_ctrl: bool, right_ctrl: bool) -> Vec<(u16, bool)> {
+    let mods: Vec<u16> = if send {
+        [(left_ctrl, KEY_LCTRL), (right_ctrl, KEY_RCTRL)]
+            .into_iter()
+            .filter_map(|(held, vk)| held.then_some(vk))
+            .collect()
+    } else {
+        vec![KEY_LSHIFT]
+    };
+    // Newline presses Shift first; Send releases Ctrl first.
+    let mut keys: Vec<(u16, bool)> = mods.iter().map(|&vk| (vk, send)).collect();
+    keys.extend([(KEY_ENTER, false), (KEY_ENTER, true)]);
+    keys.extend(mods.iter().map(|&vk| (vk, !send)));
+    keys
+}
+
+pub const MAC_SHIFT: u64 = 1 << 17;
+pub const MAC_CONTROL: u64 = 1 << 18;
+pub const MAC_OPTION: u64 = 1 << 19;
+pub const MAC_COMMAND: u64 = 1 << 20;
+/// Device-dependent left/right Command bits.
+const MAC_DEVICE_COMMAND: u64 = 0x08 | 0x10;
+
+/// macOS rewrites the event's modifier flags instead of injecting new events.
+pub fn mac_flags(flags: u64, send: bool) -> u64 {
+    if send {
+        flags & !(MAC_COMMAND | MAC_DEVICE_COMMAND)
+    } else {
+        flags | MAC_SHIFT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_conversion_per_press() {
+        let mut p = Policy::default();
+        assert_eq!(p.down(false, Some(false)), Action::Newline);
+        assert_eq!(p.down(false, Some(true)), Action::Suppress);
+        assert_eq!(p.up(false), Action::Newline);
+        assert_eq!(p.down(false, Some(true)), Action::Send);
+        assert_eq!(p.up(false), Action::Send);
+    }
+
+    #[test]
+    fn untouched_press_stays_untouched() {
+        let mut p = Policy::default();
+        assert_eq!(p.down(false, None), Action::Pass);
+        assert_eq!(p.down(false, Some(true)), Action::Pass);
+        assert_eq!(p.up(false), Action::Pass);
+        assert_eq!(p.up(false), Action::Pass);
+    }
+
+    #[test]
+    fn keypad_is_independent() {
+        let mut p = Policy::default();
+        assert_eq!(p.down(false, Some(false)), Action::Newline);
+        assert_eq!(p.down(true, Some(true)), Action::Send);
+        assert_eq!(p.up(false), Action::Newline);
+        assert_eq!(p.down(true, None), Action::Suppress);
+    }
+
+    #[test]
+    fn discord_editions() {
+        for path in [
+            r"C:\Users\a\AppData\Local\Discord\app-1.0.9269\Discord.exe",
+            r"C:\x\DiscordPTB.exe",
+            r"C:\x\DiscordCanary.exe",
+            "/Applications/Discord PTB.app/Contents/MacOS/Discord PTB",
+            "/Applications/Discord Canary.app/Contents/MacOS/Discord Canary",
+            "/Applications/Discord.app/Contents/MacOS/Discord",
+        ] {
+            assert!(is_discord(path), "{path}");
+        }
+        for path in [
+            r"C:\Discord\Update.exe",
+            "/Applications/Slack.app/Contents/MacOS/Slack",
+            "Disc",
+            "",
+            "ディスコード",
+        ] {
+            assert!(!is_discord(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_sequences() {
+        assert_eq!(
+            sequence(false, false, false),
+            [
+                (KEY_LSHIFT, false),
+                (KEY_ENTER, false),
+                (KEY_ENTER, true),
+                (KEY_LSHIFT, true)
+            ]
+        );
+        assert_eq!(
+            sequence(true, true, true),
+            [
+                (KEY_LCTRL, true),
+                (KEY_RCTRL, true),
+                (KEY_ENTER, false),
+                (KEY_ENTER, true),
+                (KEY_LCTRL, false),
+                (KEY_RCTRL, false),
+            ]
+        );
+        assert_eq!(
+            sequence(true, false, true),
+            [
+                (KEY_RCTRL, true),
+                (KEY_ENTER, false),
+                (KEY_ENTER, true),
+                (KEY_RCTRL, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn mac_flag_rewrites() {
+        let caps = 1 << 16;
+        assert_eq!(mac_flags(caps, false), caps | MAC_SHIFT);
+        assert_eq!(
+            mac_flags(MAC_COMMAND | MAC_DEVICE_COMMAND | caps, true),
+            caps
+        );
+    }
 }

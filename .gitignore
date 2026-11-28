@@ -1,7 +1,2 @@
-**/bin/
-**/obj/
 artifacts/
-*.user
-.vs/
-
 rust/target/
