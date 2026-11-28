@@ -36,6 +36,26 @@ curl -fsSL https://raw.githubusercontent.com/spa77k/enter-guard/main/scripts/ins
 
 手動で入れるなら、[リリースページ](https://github.com/spa77k/enter-guard/releases/latest)から`EnterGuard-mac.zip`を落として展開し、アプリケーションフォルダーへ移します。初回にmacOSが起動を止めたときは、[Appleの手順](https://support.apple.com/ja-jp/102445)で開きます。
 
+## 消し方
+
+### Windows
+
+PowerShellで次の1行を実行すると、起動中のEnterGuardを終了して、そのexeを削除します。
+
+```powershell
+Get-Process EnterGuard* -ErrorAction SilentlyContinue | ForEach-Object { $p = $_.Path; $_.Kill(); $_.WaitForExit(); Remove-Item -LiteralPath $p }
+```
+
+起動していないときは、置いたexeを削除するだけです。設定ファイルやレジストリは使わないため、ほかに消す物はありません。
+
+### Mac
+
+ターミナルで次の1行を実行すると、起動中なら終了し、アクセシビリティの許可を取り消して、`EnterGuard.app`を削除します。
+
+```sh
+pkill -x enter-guard; tccutil reset Accessibility works.spa77.enterguard; rm -rf /Applications/EnterGuard.app ~/Applications/EnterGuard.app
+```
+
 ## 使い方
 
 - **有効にする：** 起動直後は必ず停止中です。画面の「有効にする」を押すと変換が始まります。
