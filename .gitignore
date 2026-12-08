@@ -1,0 +1,4 @@
+artifacts/
+rust/target/
+CLAUDE.md
+AGENTS.md
